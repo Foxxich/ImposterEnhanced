@@ -77,15 +77,18 @@ function Setup({ start, run }) {
   const [mins, setMins] = useState(5);
   const [names, setNames] = useState([]);
   const [cat, setCat] = useState("Losowa");
-  const maxImps = Math.floor((count - 1) / 2);
+  const maxImps = Math.floor(count / 2);
+  const [custom, setCustom] = useState([]);
+  const [loading, setLoading] = useState(true);
+  useEffect(() => { run(async () => setCustom(await api.words())).finally(() => setLoading(false)); }, []);
+  const cats = [...new Set([...CATS, ...custom.map((w) => w.category)])];
   const n = Math.min(imps, maxImps);
 
   const play = () => run(async () => {
     const players = Array.from({ length: count }, (_, i) => names[i]?.trim() || `Gracz ${i + 1}`);
     if (new Set(players).size < count) throw new Error("Imiona muszą być różne.");
-    const custom = await api.words().catch(() => []);
-    const category = cat === "Losowa" ? pick(CATS) : cat;
-    const word = pick([...WORDS[category], ...custom.filter((w) => w.category === category).map((w) => w.word)]);
+    const category = cat === "Losowa" ? pick(cats) : cat;
+    const word = pick([...(WORDS[category] || []), ...custom.filter((w) => w.category === category).map((w) => w.word)]);
     start({ players, word, category, mins, imposters: shuffle(players).slice(0, n), first: pick(players) });
   });
 
@@ -95,12 +98,12 @@ function Setup({ start, run }) {
       <Stepper label="Gracze" value={count} min={3} max={15} set={setCount} />
       <Stepper label="Impostorzy" value={n} min={1} max={maxImps} set={setImps} />
       <Stepper label="Minuty" value={mins} min={1} max={15} set={setMins} />
-      <label>Kategoria<select value={cat} onChange={(e) => setCat(e.target.value)}>{["Losowa", ...CATS].map((c) => <option key={c}>{c}</option>)}</select></label>
+      <label>Kategoria<select value={cat} onChange={(e) => setCat(e.target.value)}>{["Losowa", ...cats].map((c) => <option key={c}>{c}</option>)}</select></label>
       <details><summary>Imiona graczy (opcjonalnie)</summary>
         {Array.from({ length: count }, (_, i) => <input key={i} maxLength={20} placeholder={`Gracz ${i + 1}`} value={names[i] || ""}
           onChange={(e) => { const x = [...names]; x[i] = e.target.value; setNames(x); }} />)}
       </details>
-      <button className="main" onClick={play}>Graj</button>
+      <button className="main" onClick={play} disabled={loading}>{loading ? "Ładowanie haseł…" : "Graj"}</button>
     </section>
   );
 }
@@ -133,8 +136,8 @@ function Round({ round, end }) {
   return (
     <section className="center">
       <p>{i + 1} z {round.players.length}</p><h2>{name}</h2>
-      <div className={"card" + (show ? (imp ? " imp" : " open") : "")}>
-        {!show ? <p>Weź telefon. Nikt inny nie patrzy.</p>
+      <div className={"card" + (show ? (imp ? "" : " open") : "")}>
+        {!show ? <p>Naciśnij poniżej, aby odkryć swoją rolę.</p>
           : imp ? <><p className="big">Jesteś impostorem</p><p>Kategoria: {round.category}</p></>
           : <><p>Twoje hasło</p><p className="big">{round.word}</p></>}
       </div>
@@ -147,16 +150,73 @@ function Round({ round, end }) {
 function Words({ user, run }) {
   const [list, setList] = useState([]);
   const [word, setWord] = useState(""), [cat, setCat] = useState(CATS[0]);
+  const [preview, setPreview] = useState(null);
+  const [importing, setImporting] = useState(false);
+  const [info, setInfo] = useState("");
   const load = async () => setList((await api.words()).filter((w) => w.created_by === user.id));
   useEffect(() => { run(load); }, []);
+
+  const readFile = (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setInfo(""); setPreview(null);
+    run(async () => {
+      if (!file.name.toLowerCase().endsWith(".txt")) throw new Error("Wybierz plik TXT.");
+      const [first, ...rest] = (await file.text()).replace(/^\uFEFF/, "").split(/\r?\n/).map((l) => l.trim());
+      const words = [...new Set(rest.filter(Boolean))];
+      if (!first || !words.length) throw new Error("Plik musi zawierać kategorię i przynajmniej jedno hasło.");
+      if (first.toLowerCase() === "losowa") throw new Error("Nazwa „Losowa” jest zajęta.");
+      const long = words.find((w) => w.length > 40);
+      if (long) throw new Error(`Hasło dłuższe niż 40 znaków: ${long}`);
+      setPreview({ category: first, words, fileName: file.name });
+    });
+  };
+
+  const importFile = async () => {
+    if (!preview || importing) return;
+    setImporting(true);
+    await run(async () => {
+      const all = await api.words();
+      const lower = (t) => t.toLowerCase();
+      const category = [...CATS, ...all.map((w) => w.category)].find((c) => lower(c) === lower(preview.category)) || preview.category;
+      const have = new Set(all.filter((w) => w.category === category).map((w) => lower(w.word)));
+      const fresh = preview.words.filter((w) => !have.has(lower(w)));
+      if (fresh.length) await api.addWords(fresh, category, user.id);
+      setInfo(`Zapisano: ${fresh.length}, pominięte duplikaty: ${preview.words.length - fresh.length}.`);
+      setPreview(null);
+      await load();
+    });
+    setImporting(false);
+  };
+
   return (
     <section>
       <h2>Twoje hasła</h2>
       <form onSubmit={(e) => { e.preventDefault(); if (word.trim()) run(async () => { await api.addWord(word.trim(), cat, user.id); setWord(""); await load(); }); }}>
         <input placeholder="Nowe hasło" maxLength={40} value={word} onChange={(e) => setWord(e.target.value)} required />
-        <select aria-label="Kategoria" value={cat} onChange={(e) => setCat(e.target.value)}>{CATS.map((c) => <option key={c}>{c}</option>)}</select>
+        <select aria-label="Kategoria" value={cat} onChange={(e) => setCat(e.target.value)}>{[...new Set([...CATS, ...list.map((w) => w.category)])].map((c) => <option key={c}>{c}</option>)}</select>
         <button className="main">Dodaj hasło</button>
       </form>
+      <div className="import-box">
+        <h3>Import z pliku TXT</h3>
+        <div className="import-example">
+          <b>Przykładowy plik: filmy.txt</b>
+          <div className="example-content"><strong>Filmy</strong>{["Titanic", "Shrek", "Avatar", "Matrix", "Interstellar"].map((w) => <div key={w}>{w}</div>)}</div>
+        </div>
+        <label className="file-button"><span>📄 Wybierz plik TXT</span><input type="file" accept=".txt,text/plain" onChange={readFile} /></label>
+        {info && <p role="status">{info}</p>}
+        {preview && (
+          <div className="preview">
+            <p><b>Podgląd importu</b></p>
+            <div className="preview-category">Kategoria: {preview.category}</div>
+            <small>{preview.fileName}</small>
+            <div className="preview-words">{preview.words.map((w) => <div key={w}>{w}</div>)}</div>
+            <button className="main" type="button" disabled={importing} onClick={importFile}>{importing ? "Importowanie..." : `Importuj (${preview.words.length})`}</button>
+            <button className="link" type="button" disabled={importing} onClick={() => setPreview(null)}>Anuluj</button>
+          </div>
+        )}
+      </div>
       {!list.length && <p>Dodaj pierwsze hasło. Trafi do puli wszystkich graczy.</p>}
       {list.map((w) => <div className="row" key={w.id}><span>{w.word} <small>{w.category}</small></span>
         <button onClick={() => run(async () => { await api.removeWord(w.id); await load(); })}>Usuń</button></div>)}

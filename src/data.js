@@ -53,12 +53,19 @@ export const api = {
   },
   async words() {
     if (isLocal) return read("imp_words", []);
-    return ok(await db.from("words").select("id, word, category, created_by"));
+    const all = [];
+    for (let from = 0; ; from += 1000) { // Supabase oddaje domyślnie maks. 1000 wierszy
+      const page = ok(await db.from("words").select("id, word, category, created_by").order("id").range(from, from + 999));
+      all.push(...page);
+      if (page.length < 1000) return all;
+    }
   },
-  async addWord(word, category, userId) {
-    if (isLocal) return write("imp_words", [...read("imp_words", []), { id: Date.now(), word, category, created_by: userId }]);
-    ok(await db.from("words").insert({ word, category }));
+  async addWords(words, category, userId) {
+    if (isLocal) return write("imp_words", [...read("imp_words", []),
+      ...words.map((word) => ({ id: crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`, word, category, created_by: userId }))]);
+    ok(await db.from("words").insert(words.map((word) => ({ word, category })))); // wszystko albo nic
   },
+  async addWord(word, category, userId) { return this.addWords([word], category, userId); },
   async removeWord(id) {
     if (isLocal) return write("imp_words", read("imp_words", []).filter((w) => w.id !== id));
     ok(await db.from("words").delete().eq("id", id));
